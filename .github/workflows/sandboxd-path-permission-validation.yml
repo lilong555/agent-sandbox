@@ -1,0 +1,70 @@
+name: Sandboxd path permission validation
+
+on:
+  push:
+    branches:
+      - validate/sandboxd-path-permission-denied-20261203
+
+permissions:
+  contents: read
+
+jobs:
+  repository-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: 3GiB
+      GOFLAGS: -p=2
+      PIP_RETRIES: "1"
+      NPM_CONFIG_FETCH_RETRIES: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 139642e9c12405fc1c00a75179d2d2bdc7a6cb09
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Record source and environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/permission-evidence"
+          {
+            git rev-parse HEAD
+            git status --short
+            git show --stat --oneline HEAD
+            sha256sum packages/sandboxd/pkg/server/filesystem.go packages/sandboxd/pkg/server/filesystem_test.go
+            go version
+            python3 --version
+            node --version
+            id
+            umask
+          } > "$RUNNER_TEMP/permission-evidence/source.txt"
+      - name: Repository make all
+        run: |
+          umask 022
+          make all 2>&1 | tee "$RUNNER_TEMP/permission-evidence/make-all.log"
+      - name: Record generated changes
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/permission-evidence"
+          git status --short > "$RUNNER_TEMP/permission-evidence/status.txt"
+          git diff > "$RUNNER_TEMP/permission-evidence/generated.diff"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandboxd-path-permission-checks
+          path: |
+            ${{ runner.temp }}/permission-evidence/
+            bin/junit*.xml
+          retention-days: 14

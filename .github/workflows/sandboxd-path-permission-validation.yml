@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 139642e9c12405fc1c00a75179d2d2bdc7a6cb09
+          ref: b341c238439767618365b340c06718a4b9d08581
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v6

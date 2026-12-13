@@ -1,0 +1,107 @@
+name: Verify WarmPool counters in both list orders
+on:
+  push:
+    branches: [validation/warm-list-order-20261213]
+permissions:
+  contents: read
+jobs:
+  order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: kubernetes-sigs/agent-sandbox
+          ref: 58fdc8fe9004fc1604917abbc30d0b5f118dbf1e
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
+      - name: Install the inventory contract test
+        run: |
+          test "$(git rev-parse HEAD)" = 58fdc8fe9004fc1604917abbc30d0b5f118dbf1e
+          cat >>extensions/controllers/sandboxwarmpool_rollingupdate_test.go <<'GO'
+
+          func TestWarmPoolInventoryListOrder(t *testing.T) {
+              ctx := context.Background()
+              scheme := newTestScheme()
+              initial := createTemplate("default")
+              current := initial.DeepCopy()
+              current.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+              pool := newTestPool("inventory", current.Name, 2)
+              r := &SandboxWarmPoolReconciler{Scheme: scheme, MaxBatchSize: 300}
+              member := func(name string, template *extensionsv1beta1.SandboxTemplate) *sandboxv1beta1.Sandbox {
+                  podHash, err := computePodTemplateHash(template)
+                  require.NoError(t, err)
+                  rawHash, err := computeSandboxBlueprintHash(template)
+                  require.NoError(t, err)
+                  sb, err := r.buildSandboxCR(pool, sandboxcontrollers.NameHash(pool.Name), template, podHash, rawHash)
+                  require.NoError(t, err)
+                  sb.Name, sb.UID = name, types.UID(name)
+                  sb.Status.Conditions = []metav1.Condition{{
+                      Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionTrue,
+                  }}
+                  return sb
+              }
+              old, fresh := member("initial", initial), member("refill", current)
+              require.Equal(t, old.Labels[sandboxv1beta1.SandboxTemplateHashLabel], fresh.Labels[sandboxv1beta1.SandboxTemplateHashLabel])
+              require.NotEqual(t, old.Spec.PodTemplate.Spec.DNSPolicy, fresh.Spec.PodTemplate.Spec.DNSPolicy)
+          
+              current.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"example.org/release": "1"}
+              require.False(t, compareSandboxBlueprint(current, &old.Spec.SandboxBlueprint))
+              require.True(t, compareSandboxBlueprint(current, &fresh.Spec.SandboxBlueprint))
+          
+              for _, order := range [][]*sandboxv1beta1.Sandbox{{old, fresh}, {fresh, old}} {
+                  t.Run(order[0].Name+"-first", func(t *testing.T) {
+                      r.Client = interceptor.NewClient(newFakeClient(scheme, current.DeepCopy(), pool.DeepCopy(), old.DeepCopy(), fresh.DeepCopy()), interceptor.Funcs{
+                          List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+                              if err := c.List(ctx, list, opts...); err != nil {
+                                  return err
+                              }
+                              items := list.(*sandboxv1beta1.SandboxList).Items
+                              require.Len(t, items, 2)
+                              if items[0].UID != order[0].UID {
+                                  items[0], items[1] = items[1], items[0]
+                              }
+                              return nil
+                          },
+                      })
+                      key := client.ObjectKeyFromObject(pool)
+                      _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+                      require.NoError(t, err)
+                      wp := &extensionsv1beta1.SandboxWarmPool{}
+                      require.NoError(t, r.Get(ctx, key, wp))
+                      st := wp.Status
+                      require.Equal(t, int32(2), st.ReadyReplicas)
+                      require.NotNil(t, st.UpdatedReplicas)
+                      require.NotNil(t, st.UpdatedReadyReplicas)
+                      t.Logf("COUNTERS first=%s ready=%d updated=%d updatedReady=%d individuallyMatching=1", order[0].Name, st.ReadyReplicas, *st.UpdatedReplicas, *st.UpdatedReadyReplicas)
+                      require.Equal(t, [2]int32{1, 1}, [2]int32{*st.UpdatedReplicas, *st.UpdatedReadyReplicas})
+                  })
+              }
+          }
+          GO
+          gofmt -w extensions/controllers/sandboxwarmpool_rollingupdate_test.go
+      - name: Reproduce order dependence on the unmodified draft
+        run: |
+          if go test ./extensions/controllers -v -run '^TestWarmPoolInventoryListOrder$' -count=1 > /tmp/actual.txt 2>&1; then
+            cat /tmp/actual.txt
+            exit 1
+          fi
+          cat /tmp/actual.txt
+          grep -F 'first=initial ready=2 updated=0 updatedReady=0 individuallyMatching=1' /tmp/actual.txt
+          grep -F 'first=refill ready=2 updated=2 updatedReady=2 individuallyMatching=1' /tmp/actual.txt
+      - name: Compare each member independently on the existing fallback path
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          f=Path('extensions/controllers/sandboxwarmpool_controller.go')
+          s=f.read_text()
+          start=s.index("// Check if we've already evaluated this specific old version.")
+          end=s.index("\n}",start)
+          f.write_text(s[:start]+"return !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)"+s[end:])
+          PY
+          git diff -- extensions/controllers/sandboxwarmpool_controller.go
+          go test ./extensions/controllers -v -run '^TestWarmPoolInventoryListOrder$' -count=3
+          go test ./extensions/controllers/... -count=1

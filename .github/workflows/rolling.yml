@@ -1,0 +1,54 @@
+name: WarmPool rolling update compatibility
+on:
+  push:
+    branches: [validation/warmpool-rolling-20261213]
+permissions:
+  contents: read
+jobs:
+  controllers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7665269538233712059d6c6c588115e4b7b8fb0e
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
+      - name: Combine extension changes with the pinned RollingUpdate draft
+        run: |
+          git fetch --no-tags --depth=2 https://github.com/kubernetes-sigs/agent-sandbox.git refs/pull/2571/head
+          test "$(git rev-parse FETCH_HEAD)" = 58fdc8fe9004fc1604917abbc30d0b5f118dbf1e
+          test "$(git rev-parse FETCH_HEAD^)" = b6f9eb5aa7978c0469e8cd4f29373aabf92445d8
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess as sp, tempfile
+          def git(*args):
+              return sp.check_output(['git',*args])
+          for f in git('diff','--name-only','FETCH_HEAD^','FETCH_HEAD','--','extensions/').decode().splitlines():
+              dest=Path(f)
+              other=git('show','FETCH_HEAD:'+f)
+              if not dest.exists():
+                  dest.write_bytes(other)
+                  continue
+              base=git('show','FETCH_HEAD^:'+f)
+              if f.endswith('sandboxwarmpool_controller.go'):
+                  def add_return(s):
+                      return s.replace(b'inactiveReplicas, allErrors := r.filterActiveSandboxes', b'inactiveReplicas, orphanPending, allErrors := r.filterActiveSandboxes').replace(b'([]sandboxv1beta1.Sandbox, int32, error) {',b'([]sandboxv1beta1.Sandbox, int32, bool, error) {')
+                  base,other=add_return(base),add_return(other)
+              with tempfile.TemporaryDirectory() as d:
+                  old,new=Path(d)/'base',Path(d)/'rolling'
+                  old.write_bytes(base)
+                  new.write_bytes(other)
+                  sp.run(['git','merge-file',str(dest),str(old),str(new)],check=True)
+          PY
+          git diff --stat
+          grep 'func .*filterActiveSandboxes\|:= r.filterActiveSandboxes' extensions/controllers/sandboxwarmpool_controller.go
+          git diff --check
+      - name: Run both controller suites
+        run: |
+          go test ./extensions/controllers/... -count=1
+          go test ./extensions/controllers -run 'RollingUpdate|ReconcilePool_MissingTemplate|OrphanTerminatingCountsAgainstTarget' -count=3

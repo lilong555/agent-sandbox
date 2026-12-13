@@ -1,0 +1,95 @@
+name: WarmPool fallback comparison cost on 58fdc8fe
+on:
+  push:
+    branches: [validation/warm-inventory-cost-20261213]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: kubernetes-sigs/agent-sandbox
+          ref: 58fdc8fe9004fc1604917abbc30d0b5f118dbf1e
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
+      - name: Benchmark classification only for mixed, Ready pool stock
+        run: |
+          test "$(git rev-parse HEAD)" = 58fdc8fe9004fc1604917abbc30d0b5f118dbf1e
+          go version
+          cat >>extensions/controllers/sandboxwarmpool_rollingupdate_test.go <<'GO'
+
+          func BenchmarkWarmInventory(b *testing.B) {
+              ctx := context.Background()
+              scheme := newTestScheme()
+              r := &SandboxWarmPoolReconciler{Scheme: scheme, MaxBatchSize: 300}
+              pool := newTestPool("inventory", "test-template", 2)
+              initial := createTemplate("default")
+              current := initial.DeepCopy()
+              current.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+              sample := func(tm *extensionsv1beta1.SandboxTemplate) *sandboxv1beta1.Sandbox {
+                  podHash, err := computePodTemplateHash(tm)
+                  require.NoError(b, err)
+                  rawHash, err := computeSandboxBlueprintHash(tm)
+                  require.NoError(b, err)
+                  sb, err := r.buildSandboxCR(pool, sandboxcontrollers.NameHash(pool.Name), tm, podHash, rawHash)
+                  require.NoError(b, err)
+                  return sb
+              }
+              old, refill := sample(initial), sample(current)
+              current.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"example.org/release":"1"}
+              hash, err := computeSandboxBlueprintHash(current)
+              require.NoError(b, err)
+              for _, n := range []int{300, 15000} {
+                  members := make([]*sandboxv1beta1.Sandbox, n)
+                  for i := range members {
+                      if i%2 == 0 {
+                          members[i] = old.DeepCopy()
+                      } else {
+                          members[i] = refill.DeepCopy()
+                      }
+                  }
+                  for _, mode := range []string{"raw", "individual", "semantic-hash", "dns-partition"} {
+                      b.Run(fmt.Sprintf("%d/%s", n, mode),func(b *testing.B) {
+                          b.ReportAllocs()
+                          b.ResetTimer()
+                          for i:=0;i<b.N;i++ {
+                              matches:=0
+                              cache:=make(map[string]bool)
+                              other:=make(map[string]bool)
+                              for _,sb:=range members {
+                                  stale:=false
+                                  switch mode {
+                                  case "raw":
+                                      stale=r.isSandboxStale(ctx,sb,current,hash,cache)
+                                  case "individual":
+                                      stale=r.isSandboxStale(ctx,sb,current,hash,make(map[string]bool))
+                                  case "semantic-hash":
+                                      key,err:=computeSemanticBlueprintHash(&sb.Spec.SandboxBlueprint)
+                                      if err!=nil { b.Fatal(err) }
+                                      var ok bool
+                                      if stale,ok=cache[key]; !ok {
+                                          stale=r.isSandboxStale(ctx,sb,current,hash,make(map[string]bool))
+                                          cache[key]=stale
+                                      }
+                                  case "dns-partition":
+                                      bucket:=cache
+                                      if sb.Spec.PodTemplate.Spec.DNSPolicy=="None" { bucket=other }
+                                      stale=r.isSandboxStale(ctx,sb,current,hash,bucket)
+                                  }
+                                  if !stale { matches++ }
+                              }
+                              if mode=="raw" && matches!=0 || mode!="raw" && matches!=n/2 { b.Fatalf("matches %d",matches) }
+                          }
+                      })
+                  }
+              }
+          }
+          GO
+          gofmt -w extensions/controllers/sandboxwarmpool_rollingupdate_test.go
+          go test ./extensions/controllers -run '^$' -bench '^BenchmarkWarmInventory$' -benchmem -benchtime=400ms -count=3

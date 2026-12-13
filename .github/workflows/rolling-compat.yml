@@ -37,7 +37,7 @@ jobs:
               base=git('show','FETCH_HEAD^:'+f)
               if f.endswith('sandboxwarmpool_controller.go'):
                   def add_return(s):
-                      return s.replace(b'inactiveReplicas, allErrors := r.filterActiveSandboxes', b'inactiveReplicas, orphanPending, allErrors := r.filterActiveSandboxes').replace(b'([]sandboxv1beta1.Sandbox, int32, error) {',b'([]sandboxv1beta1.Sandbox, int32, bool, error) {')
+                      return s.replace(b'// count them against spec.replicas (#1215).\nfunc',b'// count them against spec.replicas (#1215). The boolean reports whether an\n// orphan is waiting for template validation or deletion.\nfunc').replace(b'inactiveReplicas, allErrors := r.filterActiveSandboxes', b'inactiveReplicas, orphanPending, allErrors := r.filterActiveSandboxes').replace(b'([]sandboxv1beta1.Sandbox, int32, error) {',b'([]sandboxv1beta1.Sandbox, int32, bool, error) {')
                   base,other=add_return(base),add_return(other)
               with tempfile.TemporaryDirectory() as d:
                   old,new=Path(d)/'base',Path(d)/'rolling'
